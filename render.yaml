@@ -14,11 +14,7 @@ services:
         value: "24"
       - key: DATA_DIR
         value: ./data
-    # IMPORTANT: Render Free tier has an ephemeral filesystem (SQLite data resets
-    # on redeploy or restart). To keep registered accounts, uploaded papers, and
-    # test history permanently on Render, upgrade plan to "starter", set DATA_DIR
-    # to "/var/data", and uncomment the disk block below:
-    # disk:
-    #   name: parikshalab-data
-    #   mountPath: /var/data
-    #   sizeGB: 1
+      # Set DATABASE_URL in Render Dashboard -> Environment (e.g., from Neon.tech free Postgres)
+      # so user accounts, uploaded papers, and test history persist permanently across redeploys!
+      - key: DATABASE_URL
+        sync: false

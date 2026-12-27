@@ -134,7 +134,7 @@ export function Navbar({
                       <div className="truncate text-[11px] text-slate-400">{user.email}</div>
                       <div className="mt-2 inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2 py-0.5 text-[10px] font-bold text-emerald-700">
                         <Database className="h-3 w-3" />
-                        Synced to SQLite DB
+                        Synced to Cloud DB
                       </div>
                     </div>
                     <div className="p-1.5">

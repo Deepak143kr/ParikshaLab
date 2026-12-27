@@ -168,15 +168,15 @@ export function SettingsView({
               <p className="mt-0.5 text-xs leading-relaxed text-slate-600">
                 {user ? (
                   <>
-                    Your uploaded papers, test results, and paused mocks are saved in the{' '}
-                    <strong>SQLite database</strong> on your server (<code>{dbPath || 'data/parikshalab.sqlite'}</code>).
-                    You can clear your browser cache or log in from another browser on the same server and keep everything.
+                    Your uploaded papers, test results, and paused mocks are saved in{' '}
+                    <strong>{dbPath || 'Cloud Database (server)'}</strong>.
+                    You can log in from any device or browser and keep all your tests safely.
                   </>
                 ) : (
                   <>
                     Currently your data is saved <strong>only inside this browser</strong> (IndexedDB{' '}
-                    <code>parikshalab_db</code>). Create a free account to save all tests permanently in the server&apos;s
-                    SQLite database{backendAvailable ? '' : ' (start with npm run dev:all)'}.
+                    <code>parikshalab_db</code>). Create a free account to save all tests permanently in the server
+                    database{backendAvailable ? '' : ' (start with npm run dev:all)'}.
                   </>
                 )}
               </p>

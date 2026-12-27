@@ -293,7 +293,7 @@ export function AuthModal({
             <Database className="h-3.5 w-3.5 text-emerald-600" />
             <span>Passwords hashed with salted </span>
             <code className="font-mono text-[10px] font-semibold">scrypt</code>
-            <span>· Stored in SQLite</span>
+            <span>· Cloud DB Ready</span>
           </div>
           <div className="mt-1.5 flex items-center justify-center gap-1 text-[11px] text-emerald-700">
             <CheckCircle2 className="h-3 w-3" />

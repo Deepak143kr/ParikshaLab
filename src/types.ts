@@ -59,6 +59,7 @@ export interface Question {
   sourcePage?: number
   shiftName?: string
   sourceShiftDate?: string
+  extraNote?: string
   answerSource?: 'pdf-highlight' | 'pdf-text' | 'answer-key' | 'ai' | 'manual' | 'sample'
 }
 
@@ -86,6 +87,8 @@ export interface Paper {
   questions: Question[]
   hasAnswerKey: boolean
   shiftLabel?: string
+  chapterName?: string
+  isChapterwise?: boolean
   tags?: string[]
   isSample?: boolean
 }

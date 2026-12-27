@@ -13,13 +13,22 @@ export interface PdfShiftRange {
   endPage: number // 1-based inclusive
   examDate?: string
   examTime?: string
+  subjectGroup?: string
+  questionCountHint?: number
+  qStart?: number
+  qEnd?: number
+  isSubChapter?: boolean
 }
+
+export type PdfBookKind = 'shifts' | 'chapterwise-book' | 'single'
 
 export interface LoadedPdfHandle {
   fileName: string
   numPages: number
   detectedExam: ExamId | null
+  pdfKind: PdfBookKind
   shifts: PdfShiftRange[]
+  subChapters?: PdfShiftRange[]
   rawBuffer: ArrayBuffer
   doc: pdfjsLib.PDFDocumentProxy
 }
@@ -52,7 +61,7 @@ export function normalizePdfText(raw: string): string {
     .replace(/ﬀ/g, 'ff')
     .replace(/ﬃ/g, 'ffi')
     .replace(/ﬄ/g, 'ffl')
-    // Repair spaced-out ligature runs produced by Chrome/Playwright PDF exports (e.g., "o ff ers", "fi rst", "pro fi t", "o ffi cial")
+    // Repair spaced-out ligature runs produced by Chrome/Skia/Playwright PDF exports (e.g., "o ff ers", "fi rst", "Simpli fi cation", "Di ff erences")
     .replace(/(\w)\s+ffi\s+(\w)/g, '$1ffi$2')
     .replace(/(\w)\s+ffl\s+(\w)/g, '$1ffl$2')
     .replace(/(\w)\s+fi\s+(\w)/g, '$1fi$2')
@@ -60,6 +69,7 @@ export function normalizePdfText(raw: string): string {
     .replace(/(\w)\s+ff\s+(\w)/g, '$1ff$2')
     .replace(/\b(fi|fl|ff|ffi|ffl)\s+([a-z]{2,})/g, '$1$2')
     .replace(/([a-z]{2,})\s+(fi|fl|ff|ffi|ffl)\b/g, '$1$2')
+    .replace(/([A-Za-z])\s+(ff|fi|fl)\s*([a-z]+)/g, '$1$2$3')
     .replace(/\s+/g, ' ')
     .trim()
 }
@@ -128,23 +138,117 @@ function mapPdfSectionToExamSection(rawSec: string, examId: ExamId): string {
 }
 
 /**
- * Step 1: Open PDF, read metadata, bookmarks/outline, and detect shifts (sets)
+ * Extract structured sub-chapters from Inspector Baba-style "Chapter-wise Index" pages (§IDX2§)
+ * Columns: S. No. | Chapter Name | Page no. | Question no. | No. of questions
+ */
+async function extractSubChaptersFromIndex(
+  doc: pdfjsLib.PDFDocumentProxy,
+  pageOffset: number,
+  maxScanPages = 10
+): Promise<PdfShiftRange[]> {
+  const subs: PdfShiftRange[] = []
+  let inIdx2 = false
+  let currentSubject = ''
+  let currentSubGroup = ''
+  let idxCounter = 0
+
+  for (let p = 1; p <= Math.min(maxScanPages, doc.numPages); p++) {
+    const page = await doc.getPage(p)
+    const tc = await page.getTextContent()
+    const rawItems: TextChunk[] = []
+    for (const it of tc.items) {
+      if ('str' in it && typeof it.str === 'string' && it.str.trim().length > 0) {
+        rawItems.push({
+          str: it.str,
+          x: it.transform[4],
+          y: it.transform[5],
+          w: it.width || 0,
+          h: it.height || 8,
+        })
+      }
+    }
+    const joined = rawItems.map((i) => i.str).join(' ')
+    if (/§IDX2§|chapter-wise index/i.test(joined)) {
+      inIdx2 = true
+    } else if (inIdx2 && /§CH\d+§|\[CBT-[12]/i.test(joined)) {
+      break
+    }
+    if (!inIdx2) continue
+
+    const lines = groupIntoVisualLines(rawItems)
+    for (const l of lines) {
+      const t = l.text
+      if (!t || /^§IDX2§|^chapter-wise index|^s\.\s*no\.|^go\s+to\s+index|^for more such/i.test(t)) continue
+      // Subject heading like "01 · Static GK"
+      const subMatch = t.match(/^\d{1,2}\s*[·•\-]\s*(.+)$/)
+      if (subMatch && l.items.length <= 6 && !/\d+\s*-\s*\d+\s+\d+$/.test(t)) {
+        currentSubject = normalizePdfText(subMatch[1])
+        currentSubGroup = ''
+        continue
+      }
+      // Sub-heading like "Ancient History" / "Modern History" / "Medieval History"
+      if (
+        /^(ancient|medieval|modern)\s+history$/i.test(t) ||
+        (/^[A-Z][A-Za-z &/()-]{3,35}$/.test(t) && !/\d/.test(t))
+      ) {
+        currentSubGroup = t
+        continue
+      }
+      // Table row: "1. Dance 7 - 10 01 - 33 33" OR "3. Festivals & Fairs 14 66 - 68 03" OR "1. Agreements 241 01 01"
+      const rowMatch = t.match(
+        /^(\d{1,2})\.\s+(.+?)\s+(\d{1,3})(?:\s*-\s*(\d{1,3}))?\s+(\d{1,4})(?:\s*-\s*(\d{1,4}))?\s+(\d{1,4})$/
+      )
+      if (rowMatch) {
+        const chName = normalizePdfText(rowMatch[2])
+        const printedStart = parseInt(rowMatch[3], 10)
+        const printedEnd = rowMatch[4] ? parseInt(rowMatch[4], 10) : printedStart
+        const qStart = parseInt(rowMatch[5], 10)
+        const qEnd = rowMatch[6] ? parseInt(rowMatch[6], 10) : qStart
+        const count = parseInt(rowMatch[7], 10)
+        const startPage = Math.max(1, printedStart + pageOffset)
+        const endPage = Math.min(doc.numPages, Math.max(startPage, printedEnd + pageOffset))
+        idxCounter++
+        const label = currentSubGroup ? `${currentSubject} › ${currentSubGroup}` : currentSubject
+        subs.push({
+          id: `sub-${idxCounter}`,
+          title: chName,
+          subjectGroup: label || 'General',
+          startPage,
+          endPage,
+          qStart,
+          qEnd,
+          questionCountHint: count,
+          isSubChapter: true,
+        })
+      }
+    }
+  }
+  return subs
+}
+
+/**
+ * Step 1: Open PDF, read metadata, bookmarks/outline, and detect shifts OR chapterwise PYQ books!
  */
 export async function inspectPdfFile(file: File): Promise<LoadedPdfHandle> {
   const rawBuffer = await file.arrayBuffer()
   const doc = await pdfjsLib.getDocument({ data: rawBuffer.slice(0) }).promise
   const numPages = doc.numPages
 
-  // Gather sample text from first 4 pages to detect exam type
+  // Gather sample text from first 8 pages to detect exam type & format
   let sampleText = file.name + ' '
-  for (let p = 1; p <= Math.min(4, numPages); p++) {
+  for (let p = 1; p <= Math.min(8, numPages); p++) {
     const page = await doc.getPage(p)
     const tc = await page.getTextContent()
     sampleText += tc.items.map((it) => ('str' in it ? it.str : '')).join(' ') + '\n'
   }
   const detectedExam = detectExamFromText(sampleText)
 
-  // Try extracting PDF Outline (bookmarks) for multi-paper compilations like QMaths!
+  const looksChapterwiseBook =
+    /chapter[\s-]*wise\s*(solved|index|pyq|questions?)|subject\s*&\s*chapter[\s-]*wise|§CH\d+§|§IDX\d?§|smart approach|ans\.\([a-d]\)|answer\s*\([a-d]\)|inspector baba/i.test(
+      sampleText
+    )
+
+  // Try extracting PDF Outline (bookmarks) for multi-paper compilations OR chapterwise PYQ books!
   const shifts: PdfShiftRange[] = []
   try {
     const outline = await doc.getOutline()
@@ -165,16 +269,18 @@ export async function inspectPdfFile(file: File): Promise<LoadedPdfHandle> {
           }
         }
       }
-      // Filter out non-shift front matter entries like "Front & About", "Index"
-      const shiftEntries = resolved.filter(
-        (r) => !/^(front|about|index|table of contents|cover|contents|disclaimer|note)\b/i.test(r.title)
+      // Filter out non-content front matter entries like "Front & About", "Cover", "Index"
+      const contentEntries = resolved.filter(
+        (r) =>
+          !/^(front|about|index|chapter-wise index|table of contents|cover|contents|disclaimer|note)\b/i.test(
+            r.title
+          )
       )
-      if (shiftEntries.length >= 2) {
-        for (let i = 0; i < shiftEntries.length; i++) {
-          const cur = shiftEntries[i]
-          const next = shiftEntries[i + 1]
+      if (contentEntries.length >= 2) {
+        for (let i = 0; i < contentEntries.length; i++) {
+          const cur = contentEntries[i]
+          const next = contentEntries[i + 1]
           const endPage = next ? Math.max(cur.page, next.page - 1) : numPages
-          // Extract date & time hints if present
           const dateMatch = cur.title.match(/(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{4}|\d{2}[/-]\d{2}[/-]\d{4})/)
           const timeMatch = cur.title.match(/(\d{1,2}:\d{2}\s*[APap][Mm]\s*[-–]\s*\d{1,2}:\d{2}\s*[APap][Mm])/)
           shifts.push({
@@ -192,7 +298,76 @@ export async function inspectPdfFile(file: File): Promise<LoadedPdfHandle> {
     // outline unavailable
   }
 
-  // Fallback: if no outline, treat as single paper (or scan headers for large PDFs later)
+  // Decide PDF kind: 'chapterwise-book' | 'shifts' | 'single'
+  let pdfKind: PdfBookKind = 'single'
+  const entriesLookLikeShifts = shifts.some((s) => /\b(set\s*\d+|shift\s*[-–\d]|morning|afternoon|evening|\d{1,2}:\d{2}\s*[ap]m)\b/i.test(s.title))
+  if (looksChapterwiseBook || (shifts.length >= 4 && !entriesLookLikeShifts)) {
+    pdfKind = 'chapterwise-book'
+  } else if (shifts.length >= 2) {
+    pdfKind = 'shifts'
+  }
+
+  // If chapterwise book has a printed Index with question counts, enrich chapter entries + extract sub-chapters!
+  let subChapters: PdfShiftRange[] | undefined
+  if (pdfKind === 'chapterwise-book') {
+    // Find page offset between printed Index page numbers and actual PDF page numbers
+    let pageOffset = 0
+    if (shifts.length > 0) {
+      for (let p = 1; p <= Math.min(4, numPages); p++) {
+        const page = await doc.getPage(p)
+        const tc = await page.getTextContent()
+        const raw: TextChunk[] = []
+        for (const it of tc.items) {
+          if ('str' in it && typeof it.str === 'string' && it.str.trim()) {
+            raw.push({ str: it.str, x: it.transform[4], y: it.transform[5], w: it.width || 0, h: it.height || 8 })
+          }
+        }
+        const lines = groupIntoVisualLines(raw)
+        for (const l of lines) {
+          // Match "01 Simplification 65 3" or "01 Static GK 10 183 7"
+          const m = l.text.match(/^0?1\s+([A-Za-z &/()-]+?)\s+(?:\d{1,3}\s+)?(\d{1,4})\s+(\d{1,3})$/)
+          if (m && shifts[0].title.toLowerCase().includes(m[1].trim().toLowerCase().slice(0, 6))) {
+            const printedFirst = parseInt(m[3], 10)
+            pageOffset = shifts[0].startPage - printedFirst
+            break
+          }
+        }
+        if (pageOffset !== 0) break
+      }
+      // Enrich chapter question counts from §IDX§ if present
+      for (let p = 1; p <= Math.min(4, numPages); p++) {
+        const page = await doc.getPage(p)
+        const tc = await page.getTextContent()
+        const raw: TextChunk[] = []
+        for (const it of tc.items) {
+          if ('str' in it && typeof it.str === 'string' && it.str.trim()) {
+            raw.push({ str: it.str, x: it.transform[4], y: it.transform[5], w: it.width || 0, h: it.height || 8 })
+          }
+        }
+        const joined = raw.map((r) => r.str).join(' ')
+        if (!/§IDX§|\bindex\b/i.test(joined)) continue
+        const lines = groupIntoVisualLines(raw)
+        for (const l of lines) {
+          const m = l.text.match(/^(\d{1,2})\s+(.+?)\s+(?:\d{1,3}\s+)?(\d{1,4})\s+(\d{1,3})$/)
+          if (m) {
+            const chNum = parseInt(m[1], 10)
+            const qCount = parseInt(m[3], 10)
+            const target = shifts[chNum - 1]
+            if (target && !target.questionCountHint) {
+              target.questionCountHint = qCount
+            }
+          }
+        }
+      }
+    }
+
+    const extractedSubs = await extractSubChaptersFromIndex(doc, pageOffset, 10)
+    if (extractedSubs.length >= 3) {
+      subChapters = extractedSubs
+    }
+  }
+
+  // Fallback: if no outline, treat as single paper
   if (shifts.length === 0) {
     shifts.push({
       id: 'shift-1',
@@ -206,7 +381,9 @@ export async function inspectPdfFile(file: File): Promise<LoadedPdfHandle> {
     fileName: file.name,
     numPages,
     detectedExam,
+    pdfKind,
     shifts,
+    subChapters,
     rawBuffer,
     doc,
   }
@@ -362,7 +539,385 @@ function isInsideRect(x: number, y: number, r: Rect, padX = 8, padY = 6): boolea
 }
 
 /**
- * Step 2: Parse a specific shift range from a PDF (supports 2-column QMaths/Testbook/SSC/RRB layouts + green highlight answers + image crops!)
+ * Dedicated parser for Chapterwise PYQ eBooks (e.g., Inspector Baba Maths / Reasoning / GK-GS)
+ * Handles 2-column layout, 2x2 option grids without letter labels, ANSWER (a) / Ans.(a),
+ * Smart Approach explanations, ● revision bullets, and [CBT-1 · Date, Shift] badges!
+ */
+async function parseChapterwisePdfRange(
+  handle: LoadedPdfHandle,
+  shift: PdfShiftRange,
+  examId: ExamId,
+  onProgress?: (pct: number, message: string) => void
+): Promise<ParsedPaperShift> {
+  const { doc } = handle
+  const totalPages = shift.endPage - shift.startPage + 1
+  const questions: Question[] = []
+  const chapterSection =
+    mapPdfSectionToExamSection(shift.subjectGroup || shift.title, examId) ||
+    shift.subjectGroup ||
+    shift.title.replace(/^\d{1,2}\.\s*/, '')
+
+  for (let p = shift.startPage; p <= shift.endPage; p++) {
+    const progress = Math.round(((p - shift.startPage) / Math.max(1, totalPages)) * 100)
+    onProgress?.(progress, `Reading chapter page ${p} of ${shift.endPage}...`)
+
+    const page = await doc.getPage(p)
+    const tc = await page.getTextContent()
+    const visuals = await extractPageVisuals(page)
+    const midX = visuals.width / 2
+
+    const allChunks: TextChunk[] = []
+    for (const it of tc.items) {
+      if ('str' in it && typeof it.str === 'string' && it.str.trim().length > 0) {
+        allChunks.push({
+          str: it.str,
+          x: it.transform[4],
+          y: it.transform[5],
+          w: it.width || 0,
+          h: it.height || 8,
+        })
+      }
+    }
+    if (allChunks.length === 0) continue
+
+    // Ignore front/index/back matter pages
+    const fullPageStr = allChunks.map((c) => c.str).join(' ')
+    if (/§IDX\d?§|chapter-wise index|how to prepare with this ebook/i.test(fullPageStr)) continue
+
+    // Split into left & right columns
+    const columns: { chunks: TextChunk[]; colStart: number; colEnd: number }[] = [
+      {
+        chunks: allChunks.filter((c) => c.x < midX - 4),
+        colStart: 28,
+        colEnd: midX - 4,
+      },
+      {
+        chunks: allChunks.filter((c) => c.x >= midX - 4),
+        colStart: midX - 4,
+        colEnd: visuals.width - 18,
+      },
+    ]
+
+    const pendingCrops: { question: Question; rect: Rect }[] = []
+
+    for (const col of columns) {
+      if (col.chunks.length === 0) continue
+
+      // Separate shift badges like "[CBT-1 · 13 Jun 2025, Shift-II]" so they don't pollute option text
+      const shiftBadges: { text: string; y: number }[] = []
+      const cleanChunks: TextChunk[] = []
+      for (const c of col.chunks) {
+        const s = c.str.trim()
+        // Drop footers, headers, internal markers, telegram watermarks
+        if (/^§[A-Za-z0-9]+§$/.test(s)) continue
+        if (/^go\s+to\s+index$|^inspector baba|^page\s+no\.|^t\.me\/|^youtube\.com|^c\s+h\s+a\s+p\s+t\s+e\s+r$|^questions with answers|^for more such/i.test(s)) continue
+        if (c.y < 30 && /inspector|page|index|telegram|youtube/i.test(s)) continue
+        if (/^\[(?:CBT|NTPC|SSC|RRB|RRC)[^\]]{3,45}\]$/i.test(s)) {
+          shiftBadges.push({ text: s.slice(1, -1).trim(), y: c.y })
+          continue
+        }
+        // Skip big chapter banner digits/title (h > 14)
+        if (c.h > 14) continue
+        cleanChunks.push(c)
+      }
+
+      const lines = groupIntoVisualLines(cleanChunks)
+      if (lines.length === 0) continue
+
+      // Compute exact left edge of this column dynamically (works identically for left & right columns!)
+      const actualColStart = Math.min(
+        ...cleanChunks.filter((c) => c.y > 40 && c.y < visuals.height - 30).map((c) => c.x)
+      )
+      const colLeftEdge = Number.isFinite(actualColStart) ? actualColStart : col.colStart
+
+      // Detect question start lines: standalone/leading number at left edge of column (e.g. "01 ...", "10 ...", "37 ...")
+      // Ignore lines starting with ANSWER / Ans. / Smart Approach / ● / option-like continuation
+      type QBlock = {
+        num: number
+        topY: number
+        bottomY: number
+        lines: typeof lines
+      }
+      const blocks: QBlock[] = []
+      let cur: QBlock | null = null
+
+      const flush = () => {
+        if (cur) blocks.push(cur)
+        cur = null
+      }
+
+      for (const l of lines) {
+        const t = l.text
+        if (!t) continue
+        if (/^(?:go\s+to\s+index|inspector baba|for all important|join telegram|§)/i.test(t)) continue
+        if (/^\d+\s+questions?\s*[·•]/i.test(t)) continue
+
+        const firstItem = l.items[0]
+        // Question number badges sit slightly indented inside the rounded pill (colLeftEdge + 4..18)
+        // whereas continuation lines sit at colLeftEdge and option badges at colLeftEdge + 2..4
+        const isNumberBadge =
+          firstItem &&
+          firstItem.x >= colLeftEdge + 4 &&
+          firstItem.x <= colLeftEdge + 20 &&
+          /^0?\d{1,4}$/.test(firstItem.str.trim())
+        const isAnsLine = /^(?:ANSWER|Ans\.?)\s*\(?([a-dA-D])\)?/i.test(t)
+
+        if (isNumberBadge && !isAnsLine && !/^Smart Approach|^●/i.test(t)) {
+          const prevHasAns =
+            !cur || cur.lines.some((cl) => /^(?:ANSWER|Ans\.?)\s*\(?[a-dA-D]\)?/i.test(cl.text))
+          const qNum = parseInt(firstItem.str.trim(), 10)
+          const rest = normalizePdfText(l.items.slice(1).map((i) => i.str).join(' '))
+          // Start a new block if previous block already finished (has ANSWER/Ans.), or no current block yet
+          // Also ignore math lines like "30 × 3 = 90" when inside Smart Approach
+          const looksLikeMathCalc = /^[×÷+\-−=⇒]/.test(rest)
+          if (prevHasAns && !looksLikeMathCalc && (rest.length >= 2 || blocks.length === 0)) {
+            flush()
+            cur = {
+              num: qNum,
+              topY: l.y + 8,
+              bottomY: l.y - 8,
+              lines: [
+                {
+                  ...l,
+                  text: rest,
+                  items: l.items.slice(1),
+                },
+              ],
+            }
+            continue
+          }
+        }
+
+        if (cur) {
+          cur.lines.push(l)
+          cur.bottomY = Math.min(cur.bottomY, l.y - 8)
+        }
+      }
+      flush()
+
+      // Parse each question block
+      for (const blk of blocks) {
+        // Sub-chapter question-number filtering (e.g. Dance = 01..33, Music = 34..65)
+        if (shift.qStart !== undefined && blk.num < shift.qStart) continue
+        if (shift.qEnd !== undefined && blk.num > shift.qEnd) continue
+
+        const ansLineIdx = blk.lines.findIndex((l) =>
+          /^(?:ANSWER|Ans\.?)\s*\(?([a-dA-D])\)?/i.test(l.text)
+        )
+        if (ansLineIdx === -1) continue
+
+        const ansLine = blk.lines[ansLineIdx].text
+        const ansMatch = ansLine.match(/^(?:ANSWER|Ans\.?)\s*\(?([a-dA-D])\)?\s*(.*)$/i)
+        if (!ansMatch) continue
+
+        const correctAnswer = ansMatch[1].toUpperCase() as OptionKey
+        const ansTrailing = normalizePdfText(ansMatch[2] || '')
+
+        // Extract explanation / Smart Approach / ● extra bullet
+        const afterAnsLines = blk.lines.slice(ansLineIdx + 1)
+        const explanationParts: string[] = []
+        const extraParts: string[] = []
+        let inExtra = false
+
+        // GK/GS puts explanation right after "Ans.(a)" on the same line
+        if (/^Ans\.?\s*\(/i.test(ansLine) && ansTrailing) {
+          explanationParts.push(ansTrailing)
+        }
+
+        for (const al of afterAnsLines) {
+          const txt = al.text
+          if (!txt) continue
+          if (txt.startsWith('●')) {
+            inExtra = true
+            extraParts.push(txt.replace(/^●\s*/, ''))
+          } else if (/^Smart Approach\s*/i.test(txt)) {
+            inExtra = false
+            explanationParts.push(txt.replace(/^Smart Approach\s*/i, ''))
+          } else if (inExtra) {
+            extraParts.push(txt)
+          } else {
+            explanationParts.push(txt)
+          }
+        }
+
+        // Everything before ANSWER / Ans. line is stem + 4 options!
+        const beforeAnsLines = blk.lines.slice(0, ansLineIdx)
+        const optionColSplitX = colLeftEdge + (col.colEnd - colLeftEdge) * 0.48
+        const stripOptBadge = (s: string, k: string) =>
+          s.replace(new RegExp(`^\\(?${k}\\)?[.)\\s]+`, 'i'), '').trim() || s
+
+        const splitLineIntoGridCells = (
+          line: (typeof beforeAnsLines)[number]
+        ): { left: string; right: string } | null => {
+          const leftItems = line.items.filter((i) => i.x < optionColSplitX - 6)
+          const rightItems = line.items.filter((i) => i.x >= optionColSplitX - 6)
+          if (leftItems.length > 0 && rightItems.length > 0) {
+            return {
+              left: normalizePdfText(leftItems.map((i) => i.str).join(' ')),
+              right: normalizePdfText(rightItems.map((i) => i.str).join(' ')),
+            }
+          }
+          return null
+        }
+
+        let stemLines = beforeAnsLines
+        let builtOptions: QuestionOption[] = []
+
+        // Case 1: Locate exact Inspector Baba circular badge rows ('a'/'b' row & 'c'/'d' row) — supports multi-line wrapped options!
+        const aLineIdx = beforeAnsLines.findIndex(
+          (l) => l.items[0]?.str.trim() === 'a' && l.items[0].x <= colLeftEdge + 12
+        )
+        const cLineIdx =
+          aLineIdx >= 0
+            ? beforeAnsLines.findIndex(
+                (l, i) => i > aLineIdx && l.items[0]?.str.trim() === 'c' && l.items[0].x <= colLeftEdge + 12
+              )
+            : -1
+
+        if (aLineIdx >= 1 && cLineIdx > aLineIdx) {
+          stemLines = beforeAnsLines.slice(0, aLineIdx)
+          const row1Lines = beforeAnsLines.slice(aLineIdx, cLineIdx)
+          const row2Lines = beforeAnsLines.slice(cLineIdx)
+          const collectPair = (rLines: typeof beforeAnsLines, leftK: string, rightK: string) => {
+            const leftParts: string[] = []
+            const rightParts: string[] = []
+            for (const ln of rLines) {
+              const lIts = ln.items.filter((i) => i.x < optionColSplitX - 6)
+              const rIts = ln.items.filter((i) => i.x >= optionColSplitX - 6)
+              if (lIts.length) leftParts.push(normalizePdfText(lIts.map((i) => i.str).join(' ')))
+              if (rIts.length) rightParts.push(normalizePdfText(rIts.map((i) => i.str).join(' ')))
+            }
+            return {
+              left: stripOptBadge(normalizePdfText(leftParts.join(' ')), leftK),
+              right: stripOptBadge(normalizePdfText(rightParts.join(' ')), rightK),
+            }
+          }
+          const ab = collectPair(row1Lines, 'a', 'b')
+          const cd = collectPair(row2Lines, 'c', 'd')
+          if (ab.left && ab.right && cd.left && cd.right) {
+            builtOptions = [
+              { key: 'A', text: ab.left },
+              { key: 'B', text: ab.right },
+              { key: 'C', text: cd.left },
+              { key: 'D', text: cd.right },
+            ]
+          }
+        }
+
+        // Case 2: Explicit stacked A./B./C./D. or (a)/(b)/(c)/(d) options
+        if (builtOptions.length !== 4) {
+          const explicitOpts: { key: OptionKey; text: string }[] = []
+          const explicitStartIdx = beforeAnsLines.findIndex((l) => /^\(?[a-dA-D]\)?[.)]\s+/.test(l.text))
+          if (explicitStartIdx >= 1) {
+            for (const l of beforeAnsLines.slice(explicitStartIdx)) {
+              const m = l.text.match(/^\(?([a-dA-D])\)?[.)]\s*(.*)$/)
+              if (m) explicitOpts.push({ key: m[1].toUpperCase() as OptionKey, text: normalizePdfText(m[2]) })
+            }
+          }
+          if (explicitOpts.length === 4) {
+            stemLines = beforeAnsLines.slice(0, explicitStartIdx)
+            builtOptions = explicitOpts
+          }
+        }
+
+        // Case 3: Fallback 2x2 coordinate grid (last 2 rows before ANSWER)
+        if (builtOptions.length !== 4 && beforeAnsLines.length >= 2) {
+          const r1 = splitLineIntoGridCells(beforeAnsLines[beforeAnsLines.length - 2])
+          const r2 = splitLineIntoGridCells(beforeAnsLines[beforeAnsLines.length - 1])
+          if (r1 && r2) {
+            stemLines = beforeAnsLines.slice(0, beforeAnsLines.length - 2)
+            builtOptions = [
+              { key: 'A', text: stripOptBadge(r1.left, 'a') },
+              { key: 'B', text: stripOptBadge(r1.right, 'b') },
+              { key: 'C', text: stripOptBadge(r2.left, 'c') },
+              { key: 'D', text: stripOptBadge(r2.right, 'd') },
+            ]
+          } else if (beforeAnsLines.length >= 5) {
+            const last4 = beforeAnsLines.slice(-4)
+            stemLines = beforeAnsLines.slice(0, beforeAnsLines.length - 4)
+            builtOptions = OPTION_KEYS.map((k, idx) => ({
+              key: k,
+              text: stripOptBadge(last4[idx].text, k.toLowerCase()),
+            }))
+          }
+        }
+
+        // Cross-check if ANSWER (a) <val> gives an exact text answer to clean any rare edge case
+        const qText = normalizePdfText(stemLines.map((l) => l.text).join(' '))
+        if (!qText || builtOptions.length !== 4) continue
+
+        // Find matching shift badge inside this question's Y band
+        const badge = shiftBadges.find(
+          (b) => b.y <= blk.topY + 6 && b.y >= blk.bottomY - 6
+        )
+
+        const explanationText = normalizePdfText(explanationParts.join(' '))
+        const extraNote = normalizePdfText(extraParts.join(' '))
+        const isMathsSmart = /^Smart Approach/i.test(afterAnsLines[0]?.text || '')
+
+        const qObj: Question = {
+          id: `${shift.id}-q${blk.num}-${Math.random().toString(36).slice(2, 6)}`,
+          number: blk.num,
+          text: qText,
+          options: builtOptions,
+          correctAnswer,
+          explanation: explanationText || undefined,
+          shortcut: isMathsSmart ? explanationText : undefined,
+          extraNote: extraNote || undefined,
+          section: chapterSection,
+          topic: shift.title.replace(/^\d{1,2}\.\s*/, ''),
+          sourcePage: p,
+          shiftName: shift.title,
+          sourceShiftDate: badge?.text,
+          answerSource: 'pdf-text',
+        }
+
+        // Detect embedded Reasoning/Geometry diagrams inside this question block
+        const hasImg = visuals.imageRects.some(
+          (ir) =>
+            ir.x1 >= col.colStart - 10 &&
+            ir.x2 <= col.colEnd + 10 &&
+            ir.y2 <= blk.topY + 14 &&
+            ir.y1 >= blk.bottomY - 10
+        )
+        if (hasImg) {
+          pendingCrops.push({
+            question: qObj,
+            rect: {
+              x1: Math.max(8, col.colStart - 4),
+              y1: Math.max(12, blk.bottomY - 6),
+              x2: Math.min(visuals.width - 8, col.colEnd + 4),
+              y2: Math.min(visuals.height - 12, blk.topY + 8),
+            },
+          })
+        }
+
+        questions.push(qObj)
+      }
+    }
+
+    // Render cropped diagrams if any exist on this page
+    if (pendingCrops.length > 0) {
+      for (const pc of pendingCrops) {
+        const imgUrl = await cropPageRegionToDataUrl(page, pc.rect, 1.7)
+        if (imgUrl) pc.question.imageDataUrl = imgUrl
+      }
+    }
+  }
+
+  onProgress?.(100, `Extracted ${questions.length} chapterwise PYQs!`)
+
+  return {
+    id: shift.id,
+    title: shift.title,
+    questionCount: questions.length,
+    answeredCount: questions.filter((q) => Boolean(q.correctAnswer)).length,
+    questions,
+  }
+}
+
+/**
+ * Step 2: Parse a specific shift OR chapterwise PYQ book range from a PDF
  */
 export async function parsePdfShift(
   handle: LoadedPdfHandle,
@@ -370,6 +925,12 @@ export async function parsePdfShift(
   examId: ExamId,
   onProgress?: (pct: number, message: string) => void
 ): Promise<ParsedPaperShift> {
+  // Fast path: dedicated chapterwise PYQ eBook parser
+  if (handle.pdfKind === 'chapterwise-book') {
+    const chRes = await parseChapterwisePdfRange(handle, shift, examId, onProgress)
+    if (chRes.questions.length > 0) return chRes
+  }
+
   const { doc } = handle
   const totalPages = shift.endPage - shift.startPage + 1
   const questions: Question[] = []

@@ -361,6 +361,11 @@ export function PreviewEditorView({
                       {q.answerSource}
                     </span>
                   )}
+                  {q.sourceShiftDate && (
+                    <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700">
+                      {q.sourceShiftDate}
+                    </span>
+                  )}
                   {q.sourcePage && (
                     <span className="text-[10px] text-slate-400">p.{q.sourcePage}</span>
                   )}
@@ -459,8 +464,16 @@ export function PreviewEditorView({
                   </div>
                   {q.explanation && (
                     <div className="mt-3 rounded-xl bg-blue-50/70 px-3 py-2 text-xs text-slate-700">
-                      <span className="font-bold text-blue-800">Solution: </span>
+                      <span className="font-bold text-blue-800">
+                        {q.shortcut ? 'Smart Approach: ' : 'Solution: '}
+                      </span>
                       {q.explanation}
+                      {q.extraNote && (
+                        <div className="mt-1 text-slate-600">
+                          <span className="font-bold text-indigo-700">● Revision Note: </span>
+                          {q.extraNote}
+                        </div>
+                      )}
                     </div>
                   )}
                 </>

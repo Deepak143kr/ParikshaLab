@@ -88,7 +88,9 @@ export function TestEngineView({
   }, [questions])
 
   const preset = EXAM_PRESETS[paper.examId] || EXAM_PRESETS.custom
+  const isUntimed = mode === 'practice' || paper.durationMinutes === 0
   const durationAllottedSeconds = useMemo(() => {
+    if (paper.durationMinutes === 0) return 0
     if (isSubAttempt) {
       return Math.max(120, Math.round(questions.length * ((paper.durationMinutes * 60) / Math.max(1, paper.questions.length))))
     }
@@ -216,7 +218,7 @@ export function TestEngineView({
         })
       }
 
-      if (mode === 'mock') {
+      if (mode === 'mock' && paper.durationMinutes > 0) {
         setRemainingSeconds((prev) => {
           if (prev <= 1) {
             window.setTimeout(finishExam, 50)
@@ -467,9 +469,27 @@ export function TestEngineView({
     return c
   }, [questions, responses])
 
+  const practiceStats = useMemo(() => {
+    let correct = 0
+    let wrong = 0
+    for (const q of questions) {
+      const sel = responses[q.id]?.selectedOption
+      if (sel && q.correctAnswer) {
+        if (sel === q.correctAnswer) correct++
+        else wrong++
+      }
+    }
+    const total = correct + wrong
+    return {
+      correct,
+      wrong,
+      accuracy: total > 0 ? Math.round((correct / total) * 100) : 0,
+    }
+  }, [questions, responses])
+
   const practiceRevealed = mode === 'practice' && Boolean(currentResp.selectedOption)
   const timerColor =
-    mode === 'practice'
+    isUntimed
       ? 'text-slate-900 bg-slate-100 border-slate-200'
       : remainingSeconds < 60
         ? 'text-red-700 bg-red-50 border-red-300 animate-pulse'
@@ -506,10 +526,18 @@ export function TestEngineView({
         </div>
 
         <div className="flex items-center gap-2 sm:gap-3">
+          {mode === 'practice' && (practiceStats.correct + practiceStats.wrong > 0) && (
+            <div className="hidden items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 text-[11px] font-bold tabular-nums sm:flex">
+              <span className="text-emerald-700">✓ {practiceStats.correct}</span>
+              <span className="text-rose-600">✗ {practiceStats.wrong}</span>
+              <span className="text-slate-500">{practiceStats.accuracy}%</span>
+            </div>
+          )}
+
           {/* Timer */}
           <div className={`flex items-center gap-1.5 rounded-lg border px-2.5 py-1.5 font-mono text-xs font-bold tabular-nums sm:text-sm ${timerColor}`}>
             <Timer className="h-4 w-4 shrink-0" />
-            <span>{mode === 'mock' ? formatTime(remainingSeconds) : formatTime(elapsedActiveSeconds)}</span>
+            <span>{isUntimed ? formatTime(elapsedActiveSeconds) : formatTime(remainingSeconds)}</span>
           </div>
 
           {paper.sectionalLock && mode === 'mock' && (
@@ -630,6 +658,11 @@ export function TestEngineView({
                   {currentQ.topic}
                 </span>
               )}
+              {currentQ?.sourceShiftDate && (
+                <span className="rounded bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700">
+                  {currentQ.sourceShiftDate}
+                </span>
+              )}
               <span className="rounded bg-emerald-50 px-2 py-0.5 text-[11px] font-bold text-emerald-700 tabular-nums">
                 +{paper.positiveMarks}
               </span>
@@ -739,15 +772,34 @@ export function TestEngineView({
                     </div>
                     {currentQ.explanation && (
                       <p className="mt-1.5 text-xs leading-relaxed text-slate-700">
-                        <strong className="text-slate-900">Solution: </strong>
+                        <strong className="text-slate-900">
+                          {currentQ.shortcut ? 'Smart Approach: ' : 'Solution: '}
+                        </strong>
                         {currentQ.explanation}
                       </p>
                     )}
-                    {currentQ.shortcut && (
+                    {currentQ.shortcut && currentQ.shortcut !== currentQ.explanation && (
                       <p className="mt-1.5 rounded-lg bg-white/70 px-2.5 py-1.5 text-xs font-medium text-indigo-800">
                         <strong>Shortcut: </strong>
                         {currentQ.shortcut}
                       </p>
+                    )}
+                    {currentQ.extraNote && (
+                      <p className="mt-1.5 rounded-lg bg-white/80 px-2.5 py-1.5 text-xs font-medium text-slate-700">
+                        <strong className="text-indigo-700">● Revision Note: </strong>
+                        {currentQ.extraNote}
+                      </p>
+                    )}
+                    {currentIdx < questions.length - 1 && (
+                      <div className="mt-3 flex justify-end">
+                        <button
+                          onClick={handleSaveAndNext}
+                          className="inline-flex items-center gap-1 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-bold text-white transition hover:bg-slate-800"
+                        >
+                          Next Question
+                          <ChevronRight className="h-3.5 w-3.5" />
+                        </button>
+                      </div>
                     )}
                   </div>
                 )}

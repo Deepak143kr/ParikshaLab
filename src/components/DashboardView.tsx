@@ -78,15 +78,15 @@ export function DashboardView({
           <div>
             <div className="mb-3 inline-flex items-center gap-2 rounded-full border border-white/15 bg-white/10 px-3 py-1 text-xs font-medium text-blue-100 backdrop-blur-sm">
               <Zap className="h-3.5 w-3.5 text-amber-300" />
-              Reads Multi-Shift PDFs &bull; With or Without Answer Keys
+              Shift Papers &bull; Chapterwise PYQ Books &bull; Instant Practice
             </div>
             <h1 className="text-2xl font-extrabold tracking-tight sm:text-4xl">
-              Turn any Question Paper into a Real CBT Mock Test
+              Turn any Paper or PYQ Book into a Mock or Practice Test
             </h1>
             <p className="mt-3 max-w-2xl text-sm leading-relaxed text-blue-100/85 sm:text-base">
-              Upload SSC CGL, SSC CHSL, RRB NTPC, or RRB Group D PDFs (including full compilations like
-              QMaths with 32+ shifts). Take timed CBT mocks with authentic negative marking, then dive into
-              full solutions &amp; deep performance analytics.
+              Upload SSC CGL, SSC CHSL, RRB NTPC, or RRB Group D shift compilations <strong>or</strong>{' '}
+              chapterwise PYQ books (Maths, Reasoning, GK/GS). Pick a chapter for simple instant practice
+              or launch a full timed CBT mock with analytics &amp; solutions.
             </p>
             <div className="mt-6 flex flex-wrap items-center gap-3">
               <button
@@ -299,6 +299,11 @@ export function DashboardView({
                           SAMPLE
                         </span>
                       )}
+                      {paper.isChapterwise && (
+                        <span className="rounded bg-indigo-50 px-2 py-0.5 text-[10px] font-bold text-indigo-700">
+                          PYQ BOOK
+                        </span>
+                      )}
                       {keyedCount === paper.questions.length ? (
                         <span className="rounded bg-emerald-50 px-2 py-0.5 text-[10px] font-bold text-emerald-700">
                           Answer Key Ready
@@ -337,7 +342,9 @@ export function DashboardView({
                       <div className="text-[10px] text-slate-500">Questions</div>
                     </div>
                     <div>
-                      <div className="font-bold text-slate-900 tabular-nums">{paper.durationMinutes}m</div>
+                      <div className="font-bold text-slate-900 tabular-nums">
+                        {paper.durationMinutes > 0 ? `${paper.durationMinutes}m` : 'Untimed'}
+                      </div>
                       <div className="text-[10px] text-slate-500">Duration</div>
                     </div>
                     <div>

@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react'
 import {
   AlertCircle,
+  BookOpen,
   CheckCircle2,
   ClipboardPaste,
   FileKey2,
@@ -8,11 +9,13 @@ import {
   FileText,
   Layers,
   Loader2,
+  Play,
   Search,
+  Shuffle,
   Sparkles,
   Upload,
 } from 'lucide-react'
-import { ExamId, Paper, Question } from '../types'
+import { ExamId, Paper, Question, TestMode } from '../types'
 import { EXAM_LIST, EXAM_PRESETS, detectExamFromText } from '../data/exams'
 import {
   LoadedPdfHandle,
@@ -61,10 +64,18 @@ export function UploadView({
   const [progressMsg, setProgressMsg] = useState('')
   const [error, setError] = useState('')
 
-  // PDF multi-shift state
+  // PDF multi-shift / chapterwise book state
   const [pdfHandle, setPdfHandle] = useState<LoadedPdfHandle | null>(null)
+  const [chapterLevel, setChapterLevel] = useState<'chapters' | 'subchapters'>('chapters')
   const [selectedShiftIds, setSelectedShiftIds] = useState<string[]>([])
   const [shiftSearch, setShiftSearch] = useState('')
+
+  // Chapterwise simple practice quiz options
+  const [quizLimit, setQuizLimit] = useState<number>(20) // 0 = All
+  const [shuffleQs, setShuffleQs] = useState(false)
+  const [practiceTimerMode, setPracticeTimerMode] = useState<'untimed' | 'auto' | 'custom'>('untimed')
+  const [customQuizMinutes, setCustomQuizMinutes] = useState(20)
+  const [quizNegMode, setQuizNegMode] = useState<'none' | 'rrb' | 'ssc'>('none')
 
   // Paste text & separate answer key
   const [pastedText, setPastedText] = useState('')
@@ -93,11 +104,24 @@ export function UploadView({
     })
   }
 
+  const activeRangeList: PdfShiftRange[] = pdfHandle
+    ? chapterLevel === 'subchapters' && pdfHandle.subChapters?.length
+      ? pdfHandle.subChapters
+      : pdfHandle.shifts
+    : []
+
   const buildPaperFromQuestions = (
     questions: Question[],
     paperTitle: string,
     sourceName: string,
-    shiftLabel?: string
+    opts?: {
+      shiftLabel?: string
+      chapterName?: string
+      isChapterwise?: boolean
+      overrideDuration?: number
+      overrideNegative?: number
+      overridePositive?: number
+    }
   ): Paper => {
     const withKey = applyAnswerKeyToQuestions(questions)
     const sectionOrder = EXAM_PRESETS[examId].sections.map((s) => s.name)
@@ -117,9 +141,8 @@ export function UploadView({
       return { name, durationMinutes: bp?.durationMinutes }
     })
 
-    // Scale duration nicely if it's a short custom sample
-    let finalDuration = durationMinutes
-    if (withKey.length < 25 && durationMinutes === preset.durationMinutes) {
+    let finalDuration = opts?.overrideDuration ?? durationMinutes
+    if (opts?.overrideDuration === undefined && withKey.length < 25 && durationMinutes === preset.durationMinutes) {
       finalDuration = Math.max(5, Math.round(withKey.length * (preset.durationMinutes / preset.totalQuestions)))
     }
 
@@ -130,13 +153,16 @@ export function UploadView({
       sourceFileName: sourceName,
       createdAt: Date.now(),
       durationMinutes: finalDuration,
-      positiveMarks,
-      negativeMarks,
-      sectionalLock: sectionalLock && preset.hasSectionalTiming,
+      positiveMarks: opts?.overridePositive ?? positiveMarks,
+      negativeMarks: opts?.overrideNegative ?? negativeMarks,
+      sectionalLock: opts?.isChapterwise ? false : sectionalLock && preset.hasSectionalTiming,
       sections,
       questions: withKey,
       hasAnswerKey: withKey.some((q) => Boolean(q.correctAnswer)),
-      shiftLabel,
+      shiftLabel: opts?.shiftLabel,
+      chapterName: opts?.chapterName,
+      isChapterwise: opts?.isChapterwise,
+      tags: opts?.isChapterwise ? ['Chapterwise PYQ', ...(opts.chapterName ? [opts.chapterName] : [])] : undefined,
     }
   }
 
@@ -144,6 +170,8 @@ export function UploadView({
     setError('')
     setPdfHandle(null)
     setSelectedShiftIds([])
+    setChapterLevel('chapters')
+    setShiftSearch('')
     setLoadedFileName(file.name)
     setTitle(file.name.replace(/\.[^.]+$/, '').replace(/[-_]+/g, ' '))
     setIsLoading(true)
@@ -158,9 +186,22 @@ export function UploadView({
           applyExamPreset(handle.detectedExam)
         }
         setPdfHandle(handle)
-        if (handle.shifts.length === 1) {
+        if (handle.pdfKind === 'chapterwise-book') {
+          if (handle.subChapters?.length) {
+            setChapterLevel('subchapters')
+            setSelectedShiftIds([handle.subChapters[0].id])
+          } else {
+            setSelectedShiftIds([handle.shifts[0].id])
+          }
+          setProgressPct(100)
+          setProgressMsg(
+            handle.subChapters?.length
+              ? `Detected Chapterwise PYQ Book with ${handle.shifts.length} subjects & ${handle.subChapters.length} chapters!`
+              : `Detected Chapterwise PYQ Book with ${handle.shifts.length} chapters!`
+          )
+        } else if (handle.shifts.length === 1) {
           setSelectedShiftIds([handle.shifts[0].id])
-          setProgressMsg('Extracting questions & scanning for highlighted answers...')
+          setProgressMsg('Extracting questions & scanning for answers...')
           const parsed = await parsePdfShift(
             handle,
             handle.shifts[0],
@@ -172,7 +213,7 @@ export function UploadView({
           )
           if (parsed.questions.length === 0) {
             setError(
-              'No structured text questions found in this PDF. It may be a scanned image PDF. Try pasting the text in the "Paste Text" tab or upload a text-searchable PDF.'
+              'No structured text questions found in this PDF. It may be a scanned image PDF. Try pasting text in the "Paste Text" tab or upload a searchable PDF.'
             )
           } else {
             const paper = buildPaperFromQuestions(
@@ -183,7 +224,6 @@ export function UploadView({
             onPaperReady(paper, 'preview')
           }
         } else {
-          // Pre-select the first shift for instant convenience
           setSelectedShiftIds([handle.shifts[0].id])
           setProgressPct(100)
           setProgressMsg(`Found ${handle.shifts.length} shifts inside ${file.name}! Choose below.`)
@@ -215,6 +255,76 @@ export function UploadView({
     }
   }
 
+  const handleImportChapterwiseQuiz = async (launchMode: TestMode | 'preview') => {
+    if (!pdfHandle || selectedShiftIds.length === 0) return
+    setError('')
+    setIsLoading(true)
+    const chosen = activeRangeList.filter((s) => selectedShiftIds.includes(s.id))
+    const combinedQs: Question[] = []
+
+    try {
+      for (let i = 0; i < chosen.length; i++) {
+        const ch = chosen[i]
+        const parsed = await parsePdfShift(pdfHandle, ch, examId, (pct, msg) => {
+          const overall = Math.round(((i + pct / 100) / chosen.length) * 100)
+          setProgressPct(overall)
+          setProgressMsg(`[${i + 1}/${chosen.length}] ${ch.title}: ${msg}`)
+        })
+        combinedQs.push(...parsed.questions)
+      }
+
+      if (combinedQs.length === 0) {
+        setError('Could not extract questions from the selected chapter(s). Try selecting another chapter.')
+        return
+      }
+
+      let finalQs = [...combinedQs]
+      if (shuffleQs) {
+        for (let i = finalQs.length - 1; i > 0; i--) {
+          const j = Math.floor(Math.random() * (i + 1))
+          ;[finalQs[i], finalQs[j]] = [finalQs[j], finalQs[i]]
+        }
+      }
+      if (quizLimit > 0 && finalQs.length > quizLimit && launchMode !== 'preview') {
+        finalQs = finalQs.slice(0, quizLimit)
+      }
+
+      // Re-number sequentially for clean quiz display
+      finalQs = finalQs.map((q, idx) => ({ ...q, number: idx + 1 }))
+
+      const bookShort = pdfHandle.fileName.replace(/\.pdf$/i, '').replace(/[-_]+/g, ' ')
+      const chapterLabel =
+        chosen.length === 1 ? chosen[0].title.replace(/^\d{1,2}\.\s*/, '') : `${chosen.length} Chapters`
+      const quizTitle = `${bookShort} — ${chapterLabel} (${finalQs.length} PYQs)`
+
+      const overrideDuration =
+        launchMode === 'practice' && practiceTimerMode === 'untimed'
+          ? 0
+          : practiceTimerMode === 'auto'
+            ? Math.max(5, finalQs.length)
+            : practiceTimerMode === 'custom'
+              ? customQuizMinutes
+              : Math.max(5, finalQs.length)
+
+      const overrideNegative =
+        quizNegMode === 'none' ? 0 : quizNegMode === 'rrb' ? 1 / 3 : 0.5
+
+      const paper = buildPaperFromQuestions(finalQs, quizTitle, pdfHandle.fileName, {
+        chapterName: chapterLabel,
+        isChapterwise: true,
+        overrideDuration,
+        overrideNegative,
+        overridePositive: quizNegMode === 'ssc' ? 2 : 1,
+      })
+
+      onPaperReady(paper, launchMode)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to extract chapter PYQs.')
+    } finally {
+      setIsLoading(false)
+    }
+  }
+
   const handleImportSelectedShifts = async (launchPreview: boolean) => {
     if (!pdfHandle || selectedShiftIds.length === 0) return
     setError('')
@@ -232,11 +342,14 @@ export function UploadView({
         })
         if (parsed.questions.length > 0) {
           const baseName = pdfHandle.fileName.replace(/\.pdf$/i, '').replace(/[-_]+/g, ' ')
-          const paperTitle = chosenShifts.length === 1 && title.trim() && title.trim() !== baseName
-            ? title.trim()
-            : `${sh.title} (${EXAM_PRESETS[examId].name})`
+          const paperTitle =
+            chosenShifts.length === 1 && title.trim() && title.trim() !== baseName
+              ? title.trim()
+              : `${sh.title} (${EXAM_PRESETS[examId].name})`
           builtPapers.push(
-            buildPaperFromQuestions(parsed.questions, paperTitle, pdfHandle.fileName, sh.title)
+            buildPaperFromQuestions(parsed.questions, paperTitle, pdfHandle.fileName, {
+              shiftLabel: sh.title,
+            })
           )
         }
       }
@@ -286,9 +399,11 @@ export function UploadView({
     }
   }
 
-  const filteredShifts = pdfHandle
-    ? pdfHandle.shifts.filter((s) => s.title.toLowerCase().includes(shiftSearch.toLowerCase()))
-    : []
+  const filteredRanges = activeRangeList.filter(
+    (s) =>
+      s.title.toLowerCase().includes(shiftSearch.toLowerCase()) ||
+      (s.subjectGroup || '').toLowerCase().includes(shiftSearch.toLowerCase())
+  )
 
   const toggleShift = (id: string) => {
     setSelectedShiftIds((prev) =>
@@ -296,13 +411,17 @@ export function UploadView({
     )
   }
 
+  const isChapterwiseBook = pdfHandle?.pdfKind === 'chapterwise-book'
+
   return (
     <div className="mx-auto max-w-5xl space-y-6 px-4 py-6 sm:px-6 sm:py-8">
       <div>
-        <h1 className="text-2xl font-extrabold text-slate-900 sm:text-3xl">Upload Question Paper</h1>
+        <h1 className="text-2xl font-extrabold text-slate-900 sm:text-3xl">
+          Upload Question Paper or PYQ Book
+        </h1>
         <p className="mt-1 text-sm text-slate-500">
-          Works with papers <strong>with answers</strong> (green highlights, ticks, inline answers, trailing key)
-          or <strong>without answers</strong> (add key later or solve with AI).
+          Supports <strong>Full Shift Papers</strong> (with or without answer keys) AND{' '}
+          <strong>Chapterwise PYQ Books</strong> (Maths, Reasoning, GK/GS — pick any chapter for instant practice!).
         </p>
       </div>
 
@@ -340,63 +459,65 @@ export function UploadView({
           })}
         </div>
 
-        <div className="mt-4 grid gap-3 sm:grid-cols-4">
-          <label className="block">
-            <span className="text-[11px] font-semibold text-slate-500">Duration (mins)</span>
-            <input
-              type="number"
-              min={1}
-              max={300}
-              value={durationMinutes}
-              onChange={(e) => setDurationMinutes(Math.max(1, Number(e.target.value)))}
-              className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-semibold tabular-nums outline-none focus:border-blue-500"
-            />
-          </label>
-          <label className="block">
-            <span className="text-[11px] font-semibold text-slate-500">Marks / Correct</span>
-            <input
-              type="number"
-              step="0.25"
-              min={0.25}
-              value={positiveMarks}
-              onChange={(e) => setPositiveMarks(Math.max(0.25, Number(e.target.value)))}
-              className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-semibold tabular-nums outline-none focus:border-blue-500"
-            />
-          </label>
-          <label className="block">
-            <span className="text-[11px] font-semibold text-slate-500">Negative / Wrong</span>
-            <input
-              type="number"
-              step="0.01"
-              min={0}
-              value={Number(negativeMarks.toFixed(4))}
-              onChange={(e) => setNegativeMarks(Math.max(0, Number(e.target.value)))}
-              className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-semibold tabular-nums outline-none focus:border-blue-500"
-            />
-          </label>
-          <div className="flex items-end pb-1">
-            {EXAM_PRESETS[examId].hasSectionalTiming ? (
-              <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-700">
-                <input
-                  type="checkbox"
-                  checked={sectionalLock}
-                  onChange={(e) => setSectionalLock(e.target.checked)}
-                  className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
-                />
-                15-min Sectional Lock
-              </label>
-            ) : (
-              <div className="text-xs text-slate-400">Free navigation across all sections</div>
-            )}
+        {!isChapterwiseBook && (
+          <div className="mt-4 grid gap-3 sm:grid-cols-4">
+            <label className="block">
+              <span className="text-[11px] font-semibold text-slate-500">Duration (mins)</span>
+              <input
+                type="number"
+                min={1}
+                max={300}
+                value={durationMinutes}
+                onChange={(e) => setDurationMinutes(Math.max(1, Number(e.target.value)))}
+                className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-semibold tabular-nums outline-none focus:border-blue-500"
+              />
+            </label>
+            <label className="block">
+              <span className="text-[11px] font-semibold text-slate-500">Marks / Correct</span>
+              <input
+                type="number"
+                step="0.25"
+                min={0.25}
+                value={positiveMarks}
+                onChange={(e) => setPositiveMarks(Math.max(0.25, Number(e.target.value)))}
+                className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-semibold tabular-nums outline-none focus:border-blue-500"
+              />
+            </label>
+            <label className="block">
+              <span className="text-[11px] font-semibold text-slate-500">Negative / Wrong</span>
+              <input
+                type="number"
+                step="0.01"
+                min={0}
+                value={Number(negativeMarks.toFixed(4))}
+                onChange={(e) => setNegativeMarks(Math.max(0, Number(e.target.value)))}
+                className="mt-1 w-full rounded-lg border border-slate-200 px-3 py-2 text-sm font-semibold tabular-nums outline-none focus:border-blue-500"
+              />
+            </label>
+            <div className="flex items-end pb-1">
+              {EXAM_PRESETS[examId].hasSectionalTiming ? (
+                <label className="flex cursor-pointer items-center gap-2 text-xs font-semibold text-slate-700">
+                  <input
+                    type="checkbox"
+                    checked={sectionalLock}
+                    onChange={(e) => setSectionalLock(e.target.checked)}
+                    className="h-4 w-4 rounded border-slate-300 text-blue-600 focus:ring-blue-500"
+                  />
+                  15-min Sectional Lock
+                </label>
+              ) : (
+                <div className="text-xs text-slate-400">Free navigation across all sections</div>
+              )}
+            </div>
           </div>
-        </div>
+        )}
       </div>
 
       {/* Step 2: Upload File or Paste Text */}
       <div className="rounded-2xl border border-slate-200 bg-white p-5 shadow-xs sm:p-6">
         <div className="mb-4 flex flex-wrap items-center justify-between gap-3">
           <h2 className="text-sm font-bold uppercase tracking-wider text-slate-500">
-            2. Upload Paper Source
+            2. Upload Paper or Chapterwise Book PDF
           </h2>
           <div className="inline-flex rounded-xl bg-slate-100 p-1">
             <button
@@ -435,7 +556,7 @@ export function UploadView({
                 if (file) handleFileSelected(file)
               }}
               onClick={() => fileInputRef.current?.click()}
-              className={`cursor-pointer rounded-2xl border-2 border-dashed p-8 text-center transition sm:p-12 ${
+              className={`cursor-pointer rounded-2xl border-2 border-dashed p-8 text-center transition sm:p-10 ${
                 dragActive
                   ? 'border-blue-500 bg-blue-50'
                   : 'border-slate-300 bg-slate-50/70 hover:border-blue-400 hover:bg-blue-50/40'
@@ -464,18 +585,22 @@ export function UploadView({
                   ? progressMsg || 'Processing file...'
                   : loadedFileName && pdfHandle
                     ? `Loaded: ${loadedFileName}`
-                    : 'Drop your Question Paper PDF here, or click to browse'}
+                    : 'Drop any Shift Paper or Chapterwise PYQ Book PDF here'}
               </h3>
               <p className="mt-1.5 text-xs text-slate-500">
-                Supports <strong>PDF</strong> (single paper OR multi-shift compilations like RRB NTPC 32-Paper PDF),{' '}
-                <strong>TXT</strong>, <strong>CSV</strong>, and <strong>JSON</strong>.
+                Supports <strong>Chapterwise PYQ Books</strong> (Maths, Reasoning, GK/GS with answers &amp; Smart Approach),{' '}
+                <strong>Multi-Shift PDFs</strong>, TXT, CSV, and JSON.
               </p>
 
               {!isLoading && (
                 <div className="mt-5 flex flex-wrap justify-center gap-2 text-[11px] font-medium text-slate-600">
                   <span className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 shadow-2xs ring-1 ring-slate-200">
+                    <BookOpen className="h-3 w-3 text-indigo-600" />
+                    Chapterwise PYQ Books
+                  </span>
+                  <span className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 shadow-2xs ring-1 ring-slate-200">
                     <CheckCircle2 className="h-3 w-3 text-emerald-600" />
-                    Green Highlight Key Detection
+                    Auto Answer &amp; Solution Detection
                   </span>
                   <span className="inline-flex items-center gap-1 rounded-full bg-white px-2.5 py-1 shadow-2xs ring-1 ring-slate-200">
                     <Layers className="h-3 w-3 text-blue-600" />
@@ -501,8 +626,245 @@ export function UploadView({
               )}
             </div>
 
-            {/* Multi-Shift PDF Selector */}
-            {pdfHandle && pdfHandle.shifts.length > 1 && (
+            {/* CHAPTERWISE PYQ BOOK STUDIO */}
+            {pdfHandle && isChapterwiseBook && (
+              <div className="mt-6 space-y-5 rounded-2xl border border-indigo-200 bg-gradient-to-br from-indigo-50/70 via-white to-blue-50/60 p-5">
+                <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2 py-0.5 text-[10px] font-bold text-white">
+                        <BookOpen className="h-3 w-3" />
+                        CHAPTERWISE PYQ BOOK
+                      </span>
+                      <span className="text-xs font-medium text-slate-600">
+                        {pdfHandle.numPages} pages &bull; {pdfHandle.shifts.length} main{' '}
+                        {pdfHandle.subChapters?.length ? 'subjects' : 'chapters'}
+                        {pdfHandle.subChapters?.length ? ` · ${pdfHandle.subChapters.length} topics` : ''}
+                      </span>
+                    </div>
+                    <h3 className="mt-1 text-base font-bold text-slate-900">
+                      Pick Chapter(s) for Simple Practice or Timed Quiz
+                    </h3>
+                  </div>
+
+                  <div className="relative w-full sm:w-64">
+                    <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-slate-400" />
+                    <input
+                      type="text"
+                      value={shiftSearch}
+                      onChange={(e) => setShiftSearch(e.target.value)}
+                      placeholder="Search chapter or topic..."
+                      className="w-full rounded-lg border border-slate-200 bg-white py-1.5 pl-9 pr-3 text-xs outline-none focus:border-indigo-500"
+                    />
+                  </div>
+                </div>
+
+                {/* Subject vs Sub-Chapter Toggle (e.g. for GK/GS books!) */}
+                {pdfHandle.subChapters && pdfHandle.subChapters.length > 0 && (
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="inline-flex rounded-xl bg-white p-1 ring-1 ring-slate-200">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setChapterLevel('subchapters')
+                          setSelectedShiftIds([pdfHandle.subChapters![0].id])
+                        }}
+                        className={`rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                          chapterLevel === 'subchapters'
+                            ? 'bg-indigo-600 text-white'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        Topics / Chapters ({pdfHandle.subChapters.length})
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setChapterLevel('chapters')
+                          setSelectedShiftIds([pdfHandle.shifts[0].id])
+                        }}
+                        className={`rounded-lg px-3 py-1.5 text-xs font-bold transition ${
+                          chapterLevel === 'chapters'
+                            ? 'bg-indigo-600 text-white'
+                            : 'text-slate-600 hover:text-slate-900'
+                        }`}
+                      >
+                        Full Subjects ({pdfHandle.shifts.length})
+                      </button>
+                    </div>
+                    <span className="text-xs font-bold text-indigo-700">
+                      {selectedShiftIds.length} selected
+                    </span>
+                  </div>
+                )}
+
+                <div className="flex flex-wrap items-center gap-2 text-xs">
+                  <button
+                    type="button"
+                    onClick={() => setSelectedShiftIds(filteredRanges.slice(0, 5).map((s) => s.id))}
+                    className="font-semibold text-indigo-700 hover:underline"
+                  >
+                    Select Top 5
+                  </button>
+                  <span className="text-slate-300">|</span>
+                  <button
+                    type="button"
+                    onClick={() => setSelectedShiftIds([])}
+                    className="font-semibold text-slate-600 hover:underline"
+                  >
+                    Clear Selection
+                  </button>
+                  {!pdfHandle.subChapters?.length && (
+                    <span className="ml-auto font-bold text-indigo-700">
+                      {selectedShiftIds.length} selected
+                    </span>
+                  )}
+                </div>
+
+                {/* Chapter Checklist */}
+                <div className="grid max-h-72 gap-2 overflow-y-auto pr-1 sm:grid-cols-2 lg:grid-cols-3">
+                  {filteredRanges.map((ch) => {
+                    const checked = selectedShiftIds.includes(ch.id)
+                    return (
+                      <label
+                        key={ch.id}
+                        className={`flex cursor-pointer items-start gap-2.5 rounded-xl border p-3 transition ${
+                          checked
+                            ? 'border-indigo-500 bg-white shadow-xs ring-1 ring-indigo-500/30'
+                            : 'border-slate-200 bg-white/75 hover:bg-white'
+                        }`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleShift(ch.id)}
+                          className="mt-0.5 h-4 w-4 rounded border-slate-300 text-indigo-600"
+                        />
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-xs font-bold text-slate-900">{ch.title}</div>
+                          <div className="mt-0.5 flex flex-wrap items-center gap-1.5 text-[10px] text-slate-500">
+                            {ch.subjectGroup && (
+                              <span className="rounded bg-slate-100 px-1.5 py-0.5 font-semibold text-slate-600">
+                                {ch.subjectGroup}
+                              </span>
+                            )}
+                            {ch.questionCountHint ? (
+                              <span className="rounded bg-indigo-50 px-1.5 py-0.5 font-bold text-indigo-700">
+                                {ch.questionCountHint} Qs
+                              </span>
+                            ) : (
+                              <span>
+                                p.{ch.startPage}–{ch.endPage}
+                              </span>
+                            )}
+                          </div>
+                        </div>
+                      </label>
+                    )
+                  })}
+                </div>
+
+                {/* Quiz Builder Controls */}
+                <div className="grid gap-3 rounded-xl border border-indigo-100 bg-white p-4 sm:grid-cols-2 lg:grid-cols-4">
+                  <div>
+                    <label className="mb-1 block text-[11px] font-bold text-slate-500">Questions per Test</label>
+                    <select
+                      value={quizLimit}
+                      onChange={(e) => setQuizLimit(Number(e.target.value))}
+                      className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs font-bold text-slate-800 outline-none focus:border-indigo-500"
+                    >
+                      {[10, 15, 20, 30, 50].map((n) => (
+                        <option key={n} value={n}>
+                          {n} Questions
+                        </option>
+                      ))}
+                      <option value={0}>All Questions in Chapter</option>
+                    </select>
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-[11px] font-bold text-slate-500">Timer Mode</label>
+                    <select
+                      value={practiceTimerMode}
+                      onChange={(e) => setPracticeTimerMode(e.target.value as typeof practiceTimerMode)}
+                      className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs font-bold text-slate-800 outline-none focus:border-indigo-500"
+                    >
+                      <option value="untimed">Untimed (Relaxed Practice)</option>
+                      <option value="auto">Suggested (~1 min / Q)</option>
+                      <option value="custom">Custom Minutes</option>
+                    </select>
+                    {practiceTimerMode === 'custom' && (
+                      <input
+                        type="number"
+                        min={1}
+                        max={240}
+                        value={customQuizMinutes}
+                        onChange={(e) => setCustomQuizMinutes(Math.max(1, Number(e.target.value)))}
+                        className="mt-1.5 w-full rounded-lg border border-slate-200 px-2.5 py-1 text-xs font-semibold"
+                        placeholder="Minutes"
+                      />
+                    )}
+                  </div>
+
+                  <div>
+                    <label className="mb-1 block text-[11px] font-bold text-slate-500">Negative Marking</label>
+                    <select
+                      value={quizNegMode}
+                      onChange={(e) => setQuizNegMode(e.target.value as typeof quizNegMode)}
+                      className="w-full rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs font-bold text-slate-800 outline-none focus:border-indigo-500"
+                    >
+                      <option value="none">None (+1 / 0)</option>
+                      <option value="rrb">RRB (+1 / -1/3)</option>
+                      <option value="ssc">SSC (+2 / -0.50)</option>
+                    </select>
+                  </div>
+
+                  <div className="flex items-end pb-1">
+                    <label className="flex cursor-pointer items-center gap-2 text-xs font-bold text-slate-700">
+                      <input
+                        type="checkbox"
+                        checked={shuffleQs}
+                        onChange={(e) => setShuffleQs(e.target.checked)}
+                        className="h-4 w-4 rounded border-slate-300 text-indigo-600"
+                      />
+                      <Shuffle className="h-3.5 w-3.5 text-indigo-600" />
+                      Shuffle Questions
+                    </label>
+                  </div>
+                </div>
+
+                {/* Launch Buttons */}
+                <div className="flex flex-wrap items-center justify-end gap-2.5">
+                  <button
+                    disabled={isLoading || selectedShiftIds.length === 0}
+                    onClick={() => handleImportChapterwiseQuiz('preview')}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-bold text-slate-700 transition hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    <FileText className="h-3.5 w-3.5" />
+                    Preview &amp; Save Full Chapter
+                  </button>
+                  <button
+                    disabled={isLoading || selectedShiftIds.length === 0}
+                    onClick={() => handleImportChapterwiseQuiz('mock')}
+                    className="inline-flex items-center gap-1.5 rounded-xl border border-blue-200 bg-blue-50 px-4 py-2.5 text-xs font-bold text-blue-800 transition hover:bg-blue-100 disabled:opacity-50"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    Start Timed Quiz
+                  </button>
+                  <button
+                    disabled={isLoading || selectedShiftIds.length === 0}
+                    onClick={() => handleImportChapterwiseQuiz('practice')}
+                    className="inline-flex items-center gap-2 rounded-xl bg-indigo-600 px-5 py-2.5 text-sm font-bold text-white shadow-sm transition hover:bg-indigo-700 disabled:opacity-50"
+                  >
+                    {isLoading ? <Loader2 className="h-4 w-4 animate-spin" /> : <BookOpen className="h-4 w-4" />}
+                    Start Simple Practice
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* MULTI-SHIFT PDF SELECTOR */}
+            {pdfHandle && !isChapterwiseBook && pdfHandle.shifts.length > 1 && (
               <div className="mt-6 space-y-4 rounded-2xl border border-blue-200 bg-blue-50/40 p-5">
                 <div className="flex flex-col justify-between gap-3 sm:flex-row sm:items-center">
                   <div>
@@ -556,7 +918,7 @@ export function UploadView({
                 </div>
 
                 <div className="grid max-h-72 gap-2 overflow-y-auto pr-1 sm:grid-cols-2">
-                  {filteredShifts.map((sh) => {
+                  {filteredRanges.map((sh) => {
                     const checked = selectedShiftIds.includes(sh.id)
                     return (
                       <label
@@ -674,7 +1036,7 @@ export function UploadView({
               rows={3}
               value={separateKeyText}
               onChange={(e) => setSeparateKeyText(e.target.value)}
-              placeholder="Paste answer key pairs like: 1.A  2.C  3.B  4.D  or  1-2, 2-4, 3-1  or JSON {&quot;1&quot;:&quot;B&quot;,&quot;2&quot;:&quot;C&quot;}"
+              placeholder='Paste answer key pairs like: 1.A  2.C  3.B  4.D  or  1-2, 2-4, 3-1  or JSON {"1":"B","2":"C"}'
               className="mt-2.5 w-full rounded-xl border border-slate-200 p-3 font-mono text-xs outline-none focus:border-emerald-500"
             />
           )}

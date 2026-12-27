@@ -837,6 +837,11 @@ export function ResultsView({
                         {q.topic}
                       </span>
                     )}
+                    {q.sourceShiftDate && (
+                      <span className="rounded bg-indigo-50 px-2 py-0.5 text-[11px] font-semibold text-indigo-700">
+                        {q.sourceShiftDate}
+                      </span>
+                    )}
                     {isCorrect && (
                       <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 px-2.5 py-0.5 text-[11px] font-bold text-emerald-700">
                         <CheckCircle2 className="h-3.5 w-3.5" /> +{paper.positiveMarks}
@@ -934,11 +939,19 @@ export function ResultsView({
                 <div className="mt-3 space-y-2">
                   {q.explanation ? (
                     <div className="rounded-xl border border-blue-100 bg-blue-50/60 p-3 text-xs leading-relaxed text-slate-800">
-                      <span className="font-extrabold text-blue-900">Solution: </span>
+                      <span className="font-extrabold text-blue-900">
+                        {q.shortcut ? 'Smart Approach: ' : 'Solution: '}
+                      </span>
                       {q.explanation}
-                      {q.shortcut && (
+                      {q.shortcut && q.shortcut !== q.explanation && (
                         <div className="mt-1.5 font-semibold text-indigo-800">
                           ⚡ Shortcut: {q.shortcut}
+                        </div>
+                      )}
+                      {q.extraNote && (
+                        <div className="mt-1.5 text-slate-700">
+                          <span className="font-bold text-indigo-700">● Revision Note: </span>
+                          {q.extraNote}
                         </div>
                       )}
                     </div>

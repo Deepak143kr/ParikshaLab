@@ -5,7 +5,7 @@ node_modules/
 dist/
 
 # Local SQLite database & user data (never commit user accounts/papers!)
-data/
+/data/
 *.sqlite
 *.sqlite-wal
 *.sqlite-shm
